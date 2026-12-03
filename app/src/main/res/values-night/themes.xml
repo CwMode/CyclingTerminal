@@ -1,0 +1,8 @@
+<resources>
+    <style name="Theme.CyclingTerminal" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#101713</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:colorAccent">#84D8BC</item>
+        <item name="android:windowActionModeOverlay">true</item>
+    </style>
+</resources>

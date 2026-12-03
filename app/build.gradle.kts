@@ -23,8 +23,8 @@ android {
         applicationId = "com.example.cyclingterminal"
         minSdk = 26
         targetSdk = 36
-        versionCode = 12
-        versionName = "1.11"
+        versionCode = 14
+        versionName = "2.1"
 
         // 和风天气凭据：经 BuildConfig 注入（值存于 local.properties）
         buildConfigField("String", "QWEATHER_KEY", "\"${secret("QWEATHER_KEY")}\"")
@@ -41,6 +41,11 @@ android {
     }
 
     buildTypes {
+        debug {
+            applicationIdSuffix = ".redesign"
+            versionNameSuffix = "-redesign"
+            resValue("string", "app_name", "骑行终端·新版")
+        }
         release {
             isMinifyEnabled = true
             isShrinkResources = true
@@ -51,6 +56,16 @@ android {
             signingConfig = signingConfigs.getByName("release")
         }
     }
+    testOptions {
+        unitTests.isIncludeAndroidResources = true
+        unitTests.all {
+            it.systemProperty("robolectric.dependency.repo.url", "https://repo.maven.apache.org/maven2")
+            // Make headless native Skia rendering deterministic in layout tests.
+            it.systemProperty("robolectric.graphicsMode", "NATIVE")
+            it.maxHeapSize = "2g"
+        }
+    }
+
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
@@ -78,4 +93,10 @@ dependencies {
     implementation("androidx.compose.animation:animation")
 
     debugImplementation("androidx.compose.ui:ui-tooling")
+    debugImplementation("androidx.compose.ui:ui-test-manifest")
+
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.robolectric:robolectric:4.14.1")
+    testImplementation("androidx.test:core:1.6.1")
+    testImplementation("androidx.compose.ui:ui-test-junit4")
 }

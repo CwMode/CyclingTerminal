@@ -9,7 +9,6 @@ import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
 import android.location.GnssStatus
-import android.location.Geocoder
 import android.location.Location
 import android.location.LocationListener
 import android.location.LocationManager
@@ -25,24 +24,22 @@ import android.telephony.PhoneStateListener
 import android.telephony.SignalStrength
 import android.telephony.TelephonyCallback
 import android.telephony.TelephonyManager
+import android.view.Surface
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import org.json.JSONObject
-import java.net.HttpURLConnection
-import java.net.URL
-import java.net.URLEncoder
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 import kotlin.math.abs
-import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
 /** 时间信息 */
@@ -69,7 +66,7 @@ data class GpsData(
 data class WindData(
     val speedKmh: Float = Float.NaN,
     val directionDeg: Float = Float.NaN,
-    /** 风向中文（中国天气网，如「东南风」） */
+    /** 风向中文（如「东南风」） */
     val directionText: String = "",
     /** 风力等级（如「1级」） */
     val windLevel: String = "",
@@ -124,7 +121,7 @@ class CyclingViewModel(application: Application) : AndroidViewModel(application)
     private val _gps = MutableStateFlow(GpsData())
     val gps: StateFlow<GpsData> = _gps
 
-    /** 屏幕朝向角（0°=正北，顺时针增加，已含横屏 +90° 补偿） */
+    /** 当前屏幕顶部的朝向角（0°=正北，顺时针增加）。 */
     private val _heading = MutableStateFlow(0f)
     val heading: StateFlow<Float> = _heading
 
@@ -134,6 +131,12 @@ class CyclingViewModel(application: Application) : AndroidViewModel(application)
     /** 当前风速/风向（每分钟从网络更新一次） */
     private val _wind = MutableStateFlow(WindData())
     val wind: StateFlow<WindData> = _wind
+
+    private val _weatherStatus = MutableStateFlow(WeatherConnectionState())
+    val weatherStatus: StateFlow<WeatherConnectionState> = _weatherStatus
+
+    private val _weatherTestStatus = MutableStateFlow(WeatherConnectionState(message = ""))
+    val weatherTestStatus: StateFlow<WeatherConnectionState> = _weatherTestStatus
 
     /** 当前天气预警（无预警时为 null；用户确认后清空） */
     private val _weatherAlert = MutableStateFlow<WeatherAlert?>(null)
@@ -162,6 +165,7 @@ class CyclingViewModel(application: Application) : AndroidViewModel(application)
     /** 应用设置（持久化） */
     private val prefs = getApplication<Application>()
         .getSharedPreferences("cycling_settings", Context.MODE_PRIVATE)
+    private val weatherCredentialStore = WeatherCredentialStore(getApplication())
     private val _settings = MutableStateFlow(loadSettings())
     val settings: StateFlow<AppSettings> = _settings
 
@@ -181,8 +185,12 @@ class CyclingViewModel(application: Application) : AndroidViewModel(application)
 
     /** 定位监听是否已注册（幂等开关，防止重复注册/注销） */
     private var locationActive = false
+    private var locationFineGranted = false
+    private var signalMonitoringActive = false
 
     private val rotationMatrix = FloatArray(9)
+    private val displayRotationMatrix = FloatArray(9)
+    private var displayRotation = Surface.ROTATION_0
     private val orientationValues = FloatArray(3)
     private var sensorAzimuth = 0f
 
@@ -197,25 +205,20 @@ class CyclingViewModel(application: Application) : AndroidViewModel(application)
     /** 最近一次已知坐标（用于风速拉取，即使短暂失去定位也能用） */
     private var lastKnownLat = 0.0
     private var lastKnownLon = 0.0
+    private var hasKnownLocation = false
 
     // ---- 急刹车 / 静止识别状态 ----
     private var consecutiveBrakeSamples = 0
     private var lastBrakeAt = 0L
     private var stillSince: Long? = null
 
-    // ---- 天气网络更新（中国天气网） ----
+    // ---- 天气网络更新（和风天气） ----
+    private val weatherClient = QWeatherClient()
     private var lastWindFetchAt = 0L
-    /** 已解析的城市编号（缓存，避免每分钟重复搜索） */
-    private var resolvedCityId = ""
-    private var resolvedCityName = ""
-    /** 已确认过的预警 id，避免同一条预警重复弹窗 */
-    private var acknowledgedAlertId = ""
-
-    /** 和风天气 API Host（由 local.properties 经 BuildConfig 注入） */
-    private val qweatherHost: String get() = BuildConfig.QWEATHER_HOST
-
-    /** 和风天气 API Key（由 local.properties 经 BuildConfig 注入） */
-    private val qweatherKey: String get() = BuildConfig.QWEATHER_KEY
+    private var weatherFetchJob: Job? = null
+    private var weatherTestJob: Job? = null
+    private var weatherGeneration = 0L
+    private val acknowledgedAlertIds = linkedSetOf<String>()
 
     // ---- 纯加速度计速度积分状态 ----
     private var accelSpeedRaw = 0f
@@ -259,12 +262,13 @@ class CyclingViewModel(application: Application) : AndroidViewModel(application)
             when (event.sensor.type) {
                 Sensor.TYPE_ROTATION_VECTOR -> {
                     SensorManager.getRotationMatrixFromVector(rotationMatrix, event.values)
-                    SensorManager.getOrientation(rotationMatrix, orientationValues)
+                    val (axisX, axisY) = ScreenRotation.axes(displayRotation)
+                    SensorManager.remapCoordinateSystem(
+                        rotationMatrix, axisX, axisY, displayRotationMatrix,
+                    )
+                    SensorManager.getOrientation(displayRotationMatrix, orientationValues)
                     val azimuth = Math.toDegrees(orientationValues[0].toDouble()).toFloat()
-                    // 手机横屏向前固定安装，传感器的“自然顶部”与车头方向相差 90°，
-                    // 故顺时针补偿 90° 才是真实朝向；再叠加用户手动校准角（罗盘偏差）
-                    sensorAzimuth = (azimuth + LANDSCAPE_OFFSET_DEGREES +
-                        _settings.value.compassOffset + 360f) % 360f
+                    sensorAzimuth = (azimuth + _settings.value.compassOffset + 360f) % 360f
                     // GPS 无有效航向时，由传感器驱动朝向
                     val course = _gps.value.bearing
                     if (!course.isFinite() || _gps.value.speedMps < MIN_COURSE_SPEED) {
@@ -284,7 +288,7 @@ class CyclingViewModel(application: Application) : AndroidViewModel(application)
 
                     // 纯加速度计模式：对“前进轴”做积分估算速度（极其不稳定，会漂移）
                     if (accelModeActive) {
-                        integrateAccelSpeed(x, now)
+                        integrateAccelSpeed(ScreenRotation.forwardAcceleration(displayRotation, x, y), now)
                     }
 
                     // 急刹车：持续的高线性加速度（减速度）脉冲 + 当时确实在骑行
@@ -317,7 +321,17 @@ class CyclingViewModel(application: Application) : AndroidViewModel(application)
         override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
     }
 
-    /** 纯加速度计模式：对前进轴（横屏时 X 轴≈车头方向）积分估算速度（实验性，会漂移） */
+    /** Activity 在配置变化或恢复显示时调用；不重建 VM，骑行计时保持连续。 */
+    fun updateDisplayRotation(rotation: Int) {
+        val next = rotation.takeIf { it in Surface.ROTATION_0..Surface.ROTATION_270 }
+            ?: Surface.ROTATION_0
+        if (next == displayRotation) return
+        displayRotation = next
+        // 切换前进轴时不跨两个坐标系做积分，原有速度保留。
+        lastAccelTime = 0L
+    }
+
+    /** 纯加速度计模式：对当前屏幕顶部对应的前进轴积分（实验性，会漂移）。 */
     private fun integrateAccelSpeed(forward: Float, now: Long) {
         if (lastAccelTime == 0L) {
             lastAccelTime = now
@@ -419,6 +433,7 @@ class CyclingViewModel(application: Application) : AndroidViewModel(application)
 
         lastKnownLat = best.latitude
         lastKnownLon = best.longitude
+        hasKnownLocation = true
 
         // 速度：只信 GPS（网络定位通常不含有效速度），轻度平滑 + 更快响应
         val rawSpeed = gps?.takeIf {
@@ -512,215 +527,149 @@ class CyclingViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    /** 拉取当前天气（和风天气 QWeather 2026 新 API，含天气现象/气温/风向/风力/风速/湿度） */
-    private suspend fun fetchWeather() = withContext(Dispatchers.IO) {
-        val s = _settings.value
-        if (!s.windEnabled) return@withContext
-
-        // 1. 解析城市 → 经纬度（手动城市名用名字查；留空则用坐标反查）
-        val cityName = s.cityName.trim()
-        val (lat, lon, resolvedName) = resolveQWeatherCity(cityName, lastKnownLat, lastKnownLon)
-        if (lat == 0.0 && lon == 0.0) return@withContext
-
-        // 2. 拉实况天气（新 API：/weather/v1/current/{lat}/{lon}）
-        val url = "https://$qweatherHost/weather/v1/current/$lat/$lon?key=$qweatherKey"
-        try {
-            val conn = URL(url).openConnection() as HttpURLConnection
-            conn.connectTimeout = 10_000
-            conn.readTimeout = 10_000
-            conn.requestMethod = "GET"
-            conn.setRequestProperty("User-Agent", "Mozilla/5.0 CyclingTerminal/1.9")
-            val code = conn.responseCode
-            if (code in 200..299) {
-                val text = conn.inputStream.bufferedReader().use { it.readText() }
-                val root = JSONObject(text)
-                val condition = root.optJSONObject("condition")?.optString("text", "") ?: ""
-                val temp = root.optJSONObject("temperature")?.optDouble("value", Double.NaN)?.toFloat()
-                    ?: Float.NaN
-                // humidity 为 0~1 小数（0.2 表示 20%）
-                val humidityFrac = root.optDouble("humidity", Double.NaN)
-                val windObj = root.optJSONObject("wind")
-                val windDirDeg = windObj?.optJSONObject("direction")?.optDouble("degree", Double.NaN)?.toFloat()
-                    ?: Float.NaN
-                // speed.value 单位 m/s，需 ×3.6 转 km/h
-                val windSpeedMs = windObj?.optJSONObject("speed")?.optDouble("value", Double.NaN)?.toFloat()
-                    ?: Float.NaN
-                val windScale = windObj?.optInt("scale", -1) ?: -1
-                // 降水：type(none/rain/snow/hail) + amount.value(mm)
-                val precipObj = root.optJSONObject("precipitation")
-                val precipType = precipObj?.optString("type", "") ?: ""
-                val precipAmount = precipObj?.optJSONObject("amount")
-                    ?.optDouble("value", Double.NaN)?.toFloat() ?: Float.NaN
-                _wind.value = WindData(
-                    speedKmh = if (windSpeedMs.isFinite()) windSpeedMs * 3.6f else Float.NaN,
-                    directionDeg = if (windDirDeg.isFinite()) windDirDeg else Float.NaN,
-                    directionText = if (windDirDeg.isFinite()) degreeToCompassText(windDirDeg) else "",
-                    windLevel = if (windScale >= 0) "${windScale}级" else "",
-                    tempC = if (temp.isFinite()) temp else Float.NaN,
-                    humidity = if (humidityFrac.isFinite()) "${(humidityFrac * 100).roundToInt()}%" else "",
-                    cityName = resolvedName.ifEmpty { cityName },
-                    condition = condition,
-                    precipType = precipType,
-                    precipAmount = if (precipAmount.isFinite()) precipAmount else Float.NaN,
-                )
-                // 天气预警（同经纬度，独立接口）
-                fetchWeatherAlert(lat, lon)
-            }
-        } catch (_: Exception) {
-            // 网络失败则保留上一次数据
-        }
+    /** 主界面和设置页都可手动刷新；已有请求进行中时不会重复启动。 */
+    fun refreshWeather() {
+        maybeFetchWeather(force = true)
     }
 
-    /** 拉取天气预警（和风 /weatheralert/v1/current/{lat}/{lon}），有预警则发布、无则清空 */
-    private fun fetchWeatherAlert(lat: Double, lon: Double) {
-        try {
-            val url = "https://$qweatherHost/weatheralert/v1/current/$lat/$lon?key=$qweatherKey&lang=zh"
-            val conn = URL(url).openConnection() as HttpURLConnection
-            conn.connectTimeout = 8_000
-            conn.readTimeout = 8_000
-            conn.requestMethod = "GET"
-            conn.setRequestProperty("User-Agent", "Mozilla/5.0 CyclingTerminal/1.9")
-            val code = conn.responseCode
-            if (code !in 200..299) return
-            val text = conn.inputStream.bufferedReader().use { it.readText() }
-            val root = JSONObject(text)
-            val alerts = root.optJSONArray("alerts")
-            if (alerts == null || alerts.length() == 0) {
-                _weatherAlert.value = null
-                return
-            }
-            val a = alerts.optJSONObject(0) ?: return
-            val id = a.optString("id", "")
-            // 同一条预警已确认过，不再重复弹
-            if (id.isNotEmpty() && id == acknowledgedAlertId) {
-                _weatherAlert.value = null
-                return
-            }
-            _weatherAlert.value = WeatherAlert(
-                id = id,
-                headline = a.optString("headline", ""),
-                eventType = a.optJSONObject("eventType")?.optString("name", "") ?: "",
-                severityLabel = severityLabel(
-                    a.optJSONObject("color")?.optString("code", "") ?: "",
-                    a.optString("severity", ""),
-                ),
-                description = a.optString("description", ""),
-                instruction = a.optString("instruction", ""),
-                senderName = a.optString("senderName", ""),
+    private fun maybeFetchWeather(force: Boolean = false) {
+        val configuration = _settings.value
+        if (!configuration.windEnabled) {
+            _weatherStatus.value = _weatherStatus.value.copy(
+                status = WeatherStatus.DISABLED,
+                message = "天气与风速提醒已关闭",
+                alertMessage = "",
             )
-        } catch (_: Exception) {
+            return
         }
-    }
-
-    /** 预警颜色/级别码 → 中文级别（如「橙色预警」） */
-    private fun severityLabel(colorCode: String, severity: String): String {
-        val level = when (colorCode.lowercase()) {
-            "blue" -> "蓝色"
-            "yellow", "amber" -> "黄色"
-            "orange" -> "橙色"
-            "red" -> "红色"
-            else -> when (severity.lowercase()) {
-                "minor" -> "蓝色"
-                "moderate" -> "黄色"
-                "severe" -> "橙色"
-                "extreme" -> "红色"
-                else -> ""
+        if (configuration.weatherApiHost.isBlank() || configuration.weatherApiKey.isBlank()) {
+            _weatherStatus.value = WeatherConnectionState()
+            return
+        }
+        WeatherConfiguration.validationError(
+            configuration.weatherApiHost, configuration.weatherApiKey,
+        )?.let { error ->
+            _weatherStatus.value = WeatherConnectionState(WeatherStatus.ERROR, error)
+            return
+        }
+        if (configuration.cityName.isBlank() && !hasKnownLocation) {
+            _weatherStatus.value = _weatherStatus.value.copy(
+                status = WeatherStatus.WAITING_FOR_LOCATION,
+                message = "等待定位，也可以在设置中填写天气城市",
+            )
+            return
+        }
+        if (weatherFetchJob?.isActive == true) return
+        val elapsed = SystemClock.elapsedRealtime()
+        if (!force && lastWindFetchAt != 0L && elapsed - lastWindFetchAt < WIND_INTERVAL_MS) return
+        lastWindFetchAt = elapsed
+        val generation = weatherGeneration
+        val latitude = if (hasKnownLocation) lastKnownLat else Double.NaN
+        val longitude = if (hasKnownLocation) lastKnownLon else Double.NaN
+        weatherFetchJob = viewModelScope.launch {
+            _weatherStatus.value = _weatherStatus.value.copy(
+                status = WeatherStatus.UPDATING, message = "正在更新天气…", alertMessage = "",
+            )
+            try {
+                val snapshot = withContext(Dispatchers.IO) {
+                    weatherClient.fetch(
+                        configuration.weatherApiHost,
+                        configuration.weatherApiKey,
+                        configuration.cityName,
+                        latitude,
+                        longitude,
+                    )
+                }
+                if (generation != weatherGeneration) return@launch
+                _wind.value = snapshot.weather
+                if (snapshot.alertMessage.isEmpty()) {
+                    _weatherAlert.value = snapshot.alerts.firstOrNull { it.id !in acknowledgedAlertIds }
+                }
+                _weatherStatus.value = WeatherConnectionState(
+                    status = WeatherStatus.READY,
+                    message = "天气已更新",
+                    updatedAtMillis = System.currentTimeMillis(),
+                    alertMessage = snapshot.alertMessage,
+                )
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                if (generation == weatherGeneration) {
+                    _weatherStatus.value = _weatherStatus.value.copy(
+                        status = WeatherStatus.ERROR,
+                        message = QWeatherClient.errorMessage(failure),
+                    )
+                }
             }
         }
-        return if (level.isEmpty()) "" else "${level}预警"
     }
 
-    /** 城市名或经纬度 → 和风天气经纬度 + 显示城市名（新 GeoAPI /geo/v2/city/lookup） */
-    private fun resolveQWeatherCity(cityName: String, lat: Double, lon: Double): Triple<Double, Double, String> {
-        val isManual = cityName.isNotEmpty()
-        val query = when {
-            isManual -> URLEncoder.encode(cityName, "UTF-8")
-            lat != 0.0 || lon != 0.0 -> "$lon,$lat"
-            else -> return Triple(0.0, 0.0, "")
-        }
-        return try {
-            val url = URL("https://$qweatherHost/geo/v2/city/lookup?location=$query&range=cn&key=$qweatherKey")
-            val conn = url.openConnection() as HttpURLConnection
-            conn.connectTimeout = 8_000
-            conn.readTimeout = 8_000
-            conn.requestMethod = "GET"
-            conn.setRequestProperty("User-Agent", "Mozilla/5.0")
-            val text = conn.inputStream.bufferedReader().use { it.readText() }
-            val root = JSONObject(text)
-            if (root.optString("code") != "200") return Triple(0.0, 0.0, "")
-            val obj = root.optJSONArray("location")?.optJSONObject(0) ?: return Triple(0.0, 0.0, "")
-            val rLat = obj.optDouble("lat", 0.0)
-            val rLon = obj.optDouble("lon", 0.0)
-            // 手动查城市用 name（市/区名）；自动定位用 adm2（市级）更友好
-            val name = if (isManual) obj.optString("name")
-                       else obj.optString("adm2").ifEmpty { obj.optString("adm1").ifEmpty { obj.optString("name") } }
-            Triple(rLat, rLon, name)
-        } catch (_: Exception) {
-            Triple(0.0, 0.0, "")
-        }
+    /** 校验后一次保存城市与凭据。返回 null 表示成功，非空值可直接作为输入错误显示。 */
+    fun saveWeatherConfiguration(host: String, key: String, cityName: String? = null): String? {
+        WeatherConfiguration.validationError(host, key, allowEmpty = true)?.let { return it }
+        return applySettings(
+            _settings.value.copy(
+                weatherApiHost = WeatherConfiguration.normalizeHost(host).orEmpty(),
+                weatherApiKey = key.trim(),
+                cityName = cityName?.trim() ?: _settings.value.cityName,
+            ),
+            forceWeatherRefresh = true,
+        )
     }
 
-    /** 用最近已知坐标反查城市名（Android 内置 Geocoder，无需额外 key） */
-    private fun reverseGeocodeCity(lat: Double, lon: Double): String {
-        if (lat == 0.0 && lon == 0.0) return ""
-        return try {
-            val geocoder = Geocoder(getApplication(), Locale.CHINA)
-            val addr = geocoder.getFromLocation(lat, lon, 1)?.firstOrNull()
-            addr?.locality?.takeIf { it.isNotEmpty() }
-                ?: addr?.subAdminArea?.takeIf { it.isNotEmpty() }
-                ?: ""
-        } catch (_: Exception) {
-            ""
+    /** 测试草稿，不保存、不替换主仪表天气；无定位和城市时明确使用北京做连接测试。 */
+    fun testWeatherConnection(host: String, key: String, cityName: String = "") {
+        weatherTestJob?.cancel()
+        WeatherConfiguration.validationError(host, key)?.let { error ->
+            _weatherTestStatus.value = WeatherConnectionState(WeatherStatus.ERROR, error)
+            return
         }
-    }
-
-    /** 城市名 → 中国天气网城市编号（toy1 搜索接口） */
-    private fun searchCityId(name: String): String {
-        return try {
-            val encoded = URLEncoder.encode(name, "UTF-8")
-            val url = URL("https://toy1.weather.com.cn/search?cityname=$encoded")
-            val conn = url.openConnection() as HttpURLConnection
-            conn.connectTimeout = 8_000
-            conn.readTimeout = 8_000
-            conn.setRequestProperty("User-Agent", "Mozilla/5.0")
-            val text = conn.inputStream.bufferedReader().use { it.readText() }
-            // 形如 ([{"ref":"101010100~beijing~北京~Beijing~..."}])
-            val idx = text.indexOf("\"ref\":\"")
-            if (idx < 0) return ""
-            val start = idx + "\"ref\":\"".length
-            val end = text.indexOf('~', start)
-            if (end <= start) return ""
-            text.substring(start, end)
-        } catch (_: Exception) {
-            ""
+        val testCity = cityName.trim().ifBlank { if (hasKnownLocation) "" else "北京" }
+        val latitude = if (hasKnownLocation) lastKnownLat else Double.NaN
+        val longitude = if (hasKnownLocation) lastKnownLon else Double.NaN
+        _weatherTestStatus.value = WeatherConnectionState(
+            WeatherStatus.UPDATING,
+            if (testCity == "北京" && cityName.isBlank() && !hasKnownLocation) {
+                "正在测试连接（使用北京天气）…"
+            } else "正在测试连接…",
+        )
+        weatherTestJob = viewModelScope.launch {
+            try {
+                val snapshot = withContext(Dispatchers.IO) {
+                    weatherClient.fetch(
+                        WeatherConfiguration.normalizeHost(host)!!, key.trim(), testCity,
+                        latitude, longitude,
+                    )
+                }
+                _weatherTestStatus.value = WeatherConnectionState(
+                    status = WeatherStatus.READY,
+                    message = "连接成功，已读取${snapshot.weather.cityName}实况天气",
+                    updatedAtMillis = System.currentTimeMillis(),
+                    alertMessage = snapshot.alertMessage,
+                )
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                _weatherTestStatus.value = WeatherConnectionState(
+                    WeatherStatus.ERROR, QWeatherClient.errorMessage(failure),
+                )
+            }
         }
     }
 
-    /** 风向角度 → 八方位中文（如 313° → 西北风） */
-    private fun degreeToCompassText(deg: Float): String {
-        val d = ((deg % 360f) + 360f) % 360f
-        val idx = ((d + 22.5f) / 45f).toInt() % 8
-        return arrayOf("北风", "东北风", "东风", "东南风", "南风", "西南风", "西风", "西北风")[idx]
-    }
-
-    private fun maybeFetchWeather() {
-        val s = _settings.value
-        if (!s.windEnabled) return
-        // 有手动城市名时无需坐标；否则需要定位坐标来反查城市
-        val hasCity = s.cityName.isNotBlank()
-        if (!hasCity && lastKnownLat == 0.0 && lastKnownLon == 0.0) return
-        if (SystemClock.elapsedRealtime() - lastWindFetchAt >= WIND_INTERVAL_MS) {
-            lastWindFetchAt = SystemClock.elapsedRealtime()
-            viewModelScope.launch { fetchWeather() }
-        }
+    fun clearWeatherConnectionTest() {
+        weatherTestJob?.cancel()
+        _weatherTestStatus.value = WeatherConnectionState(message = "")
     }
 
     /** 幂等启动：注册传感器与定位监听 */
     fun start() {
-        if (started) return
-        started = true
-        startSensors()
-        startConnectivityMonitoring()
+        if (!started) {
+            started = true
+            startSensors()
+            startConnectivityMonitoring()
+        }
+        // 用户首次拒绝后可在系统设置或权限回调中重新授权，允许重试定位和信号监听。
         applyMode(_settings.value)
     }
 
@@ -729,26 +678,49 @@ class CyclingViewModel(application: Application) : AndroidViewModel(application)
         _rideSeconds.value = 0L
     }
 
-    /** 用户确认天气预警弹窗：记录已确认 id 并关闭弹窗 */
+    /** 用户确认天气预警弹窗：记录已确认 id 并关闭，不在每分钟刷新时重复弹出。 */
     fun acknowledgeWeatherAlert() {
-        _weatherAlert.value?.let { acknowledgedAlertId = it.id }
+        _weatherAlert.value?.let { acknowledgedAlertIds.add(it.id) }
+        if (acknowledgedAlertIds.size > 100) acknowledgedAlertIds.remove(acknowledgedAlertIds.first())
         _weatherAlert.value = null
     }
 
-    /** 更新设置（自动持久化并应用模式切换） */
+    /** 更新设置（自动持久化并应用模式切换）。 */
     fun updateSettings(transform: (AppSettings) -> AppSettings) {
+        applySettings(transform(_settings.value))
+    }
+
+    private fun applySettings(new: AppSettings, forceWeatherRefresh: Boolean = false): String? {
         val old = _settings.value
-        val new = transform(old)
+        if (new.weatherApiKey != old.weatherApiKey) {
+            try {
+                weatherCredentialStore.save(new.weatherApiKey)
+            } catch (_: Exception) {
+                return "无法安全保存 API Key，请检查设备存储后重试"
+            }
+        }
         _settings.value = new
         saveSettings(new)
         applyMode(new)
-        // 城市名或天气开关变化时，立即重置拉取计时，让下次 tick 立刻重新拉天气
-        if (new.cityName != old.cityName || new.windEnabled != old.windEnabled) {
-            lastWindFetchAt = 0L
+        val weatherChanged = new.cityName != old.cityName || new.windEnabled != old.windEnabled ||
+            new.weatherApiHost != old.weatherApiHost || new.weatherApiKey != old.weatherApiKey
+        if (weatherChanged) {
+            weatherGeneration++
+            weatherFetchJob?.cancel()
+            weatherFetchJob = null
+            _weatherAlert.value = null
+            if (new.cityName != old.cityName || new.weatherApiHost != old.weatherApiHost ||
+                new.weatherApiKey != old.weatherApiKey
+            ) {
+                _wind.value = WindData()
+                _weatherStatus.value = WeatherConnectionState()
+            }
         }
+        if (weatherChanged || forceWeatherRefresh) refreshWeather()
+        return null
     }
 
-    /** 应用设置：主要处理纯加速度计模式的开关（禁用/恢复卫星与移动数据） */
+    /** 应用设置：切换实验模式时暂停/恢复定位与手机信号监听。 */
     private fun applyMode(s: AppSettings) {
         val accelOn = s.accelerometerMode
         if (accelOn && !accelModeActive) {
@@ -788,20 +760,23 @@ class CyclingViewModel(application: Application) : AndroidViewModel(application)
     }
 
     private fun startLocation() {
-        if (locationActive) return
-        locationActive = true
         val app = getApplication<Application>()
-        val granted = ContextCompat.checkSelfPermission(
+        val fineGranted = ContextCompat.checkSelfPermission(
             app, Manifest.permission.ACCESS_FINE_LOCATION
-        ) == PackageManager.PERMISSION_GRANTED ||
-                ContextCompat.checkSelfPermission(
-                    app, Manifest.permission.ACCESS_COARSE_LOCATION
-                ) == PackageManager.PERMISSION_GRANTED
+        ) == PackageManager.PERMISSION_GRANTED
+        val coarseGranted = ContextCompat.checkSelfPermission(
+            app, Manifest.permission.ACCESS_COARSE_LOCATION,
+        ) == PackageManager.PERMISSION_GRANTED
 
-        if (!granted) {
-            locationActive = false
+        if (!fineGranted && !coarseGranted) {
+            stopLocation()
             return
         }
+        if (locationActive && locationFineGranted == fineGranted) return
+        // 从大致位置升级到精确位置后，重新注册此前可能因权限不足而失败的 GPS 监听。
+        if (locationActive) stopLocation()
+        locationFineGranted = fineGranted
+        locationActive = true
 
         // GPS：更快回报率，提升速度/航向刷新（系统会自动融合北斗等星座）
         try {
@@ -844,7 +819,11 @@ class CyclingViewModel(application: Application) : AndroidViewModel(application)
     private fun stopLocation() {
         if (!locationActive) return
         locationActive = false
-        locationManager.removeUpdates(locationListener)
+        try {
+            locationManager.removeUpdates(locationListener)
+        } catch (_: SecurityException) {
+            // 用户刚刚撤销权限时，停止监听不应使界面崩溃。
+        }
         try {
             locationManager.unregisterGnssStatusCallback(gnssCallback)
         } catch (_: Exception) {
@@ -852,6 +831,7 @@ class CyclingViewModel(application: Application) : AndroidViewModel(application)
     }
 
     private fun startSignalMonitoring() {
+        if (signalMonitoringActive) return
         val app = getApplication<Application>()
         val tm = app.getSystemService(Context.TELEPHONY_SERVICE) as? TelephonyManager ?: return
         try {
@@ -861,11 +841,16 @@ class CyclingViewModel(application: Application) : AndroidViewModel(application)
                 @Suppress("DEPRECATION")
                 tm.listen(legacySignalListener, PhoneStateListener.LISTEN_SIGNAL_STRENGTHS)
             }
+            signalMonitoringActive = true
         } catch (_: Exception) {
+            // 权限尚未授予或设备不支持时不标记成功，下一次 start() 可以重试。
+            signalMonitoringActive = false
         }
     }
 
     private fun stopSignalMonitoring() {
+        if (!signalMonitoringActive) return
+        signalMonitoringActive = false
         val app = getApplication<Application>()
         val tm = app.getSystemService(Context.TELEPHONY_SERVICE) as? TelephonyManager
         try {
@@ -897,6 +882,8 @@ class CyclingViewModel(application: Application) : AndroidViewModel(application)
         darkMode = prefs.getBoolean("darkMode", false),
         compassOffset = prefs.getFloat("compassOffset", 0f),
         cityName = prefs.getString("cityName", "") ?: "",
+        weatherApiHost = prefs.getString("weatherApiHost", BuildConfig.QWEATHER_HOST).orEmpty(),
+        weatherApiKey = weatherCredentialStore.read(BuildConfig.QWEATHER_KEY),
     )
 
     private fun saveSettings(s: AppSettings) {
@@ -910,6 +897,7 @@ class CyclingViewModel(application: Application) : AndroidViewModel(application)
             .putBoolean("darkMode", s.darkMode)
             .putFloat("compassOffset", s.compassOffset)
             .putString("cityName", s.cityName)
+            .putString("weatherApiHost", s.weatherApiHost)
             .apply()
     }
 
@@ -934,9 +922,6 @@ class CyclingViewModel(application: Application) : AndroidViewModel(application)
     }
 
     private companion object {
-        /** 手机横屏向前安装：传感器自然顶部相对车头方向顺时针偏移 90° */
-        const val LANDSCAPE_OFFSET_DEGREES = 90f
-
         /** GPS 回报间隔（毫秒），更小值 = 速度/航向刷新更快 */
         const val GPS_INTERVAL_MS = 500L
 
@@ -982,7 +967,5 @@ class CyclingViewModel(application: Application) : AndroidViewModel(application)
         /** 天气网络更新间隔（毫秒） */
         const val WIND_INTERVAL_MS = 60_000L
 
-        // 注：QWEATHER_HOST / QWEATHER_KEY 已从源码移除，改由 local.properties 经
-        // BuildConfig 注入（见 app/build.gradle.kts 与 local.properties.example）。
     }
 }

@@ -1,0 +1,112 @@
+{
+  "date": "2026-12-03",
+  "timezone": "Asia/Shanghai",
+  "upstream": "7b154795601e4abaa970ad87cc4c36b229f83d14",
+  "apk_file": "CyclingTerminal-2.1-fixed-landscape.apk",
+  "apk_sha256": "d56075e18c652c868692e2eeb83573efbce9f51e0df50ff39e88f4d9d7264344",
+  "apk_bytes": 9779681,
+  "application_id": "com.example.cyclingterminal.redesign",
+  "version_name": "2.1-redesign",
+  "version_code": 14,
+  "min_sdk": 26,
+  "target_sdk": 36,
+  "orientation": "sensorLandscape",
+  "dashboard_scrollable": false,
+  "signature_ok": true,
+  "same_certificate_as_v2_0": true,
+  "certificate_sha256": "34ed3650216574e5addcd57697f8c15e68ebf8bdbdb3091940befc07b1f39adf",
+  "zipalign_16kb_ok": true,
+  "tests": [
+    {
+      "name": "com.example.cyclingterminal.MainActivitySmokeTest",
+      "tests": 1,
+      "failures": 0,
+      "errors": 0,
+      "skipped": 0
+    },
+    {
+      "name": "com.example.cyclingterminal.ScreenRotationTest",
+      "tests": 2,
+      "failures": 0,
+      "errors": 0,
+      "skipped": 0
+    },
+    {
+      "name": "com.example.cyclingterminal.WeatherClientTest",
+      "tests": 10,
+      "failures": 0,
+      "errors": 0,
+      "skipped": 0
+    },
+    {
+      "name": "com.example.cyclingterminal.ui.CyclingScreenInteractionTest",
+      "tests": 4,
+      "failures": 0,
+      "errors": 0,
+      "skipped": 0
+    },
+    {
+      "name": "com.example.cyclingterminal.ui.CyclingScreenRenderTest",
+      "tests": 19,
+      "failures": 0,
+      "errors": 0,
+      "skipped": 0
+    }
+  ],
+  "total_tests": 36,
+  "lint_errors": 0,
+  "lint_warnings": 6,
+  "lint_warning_ids": [
+    "DiscouragedApi",
+    "GradleDependency",
+    "MonochromeLauncherIcon",
+    "ObsoleteSdkInt"
+  ],
+  "landscape_windows_dp": [
+    [
+      592,
+      320
+    ],
+    [
+      640,
+      360
+    ],
+    [
+      800,
+      360
+    ],
+    [
+      915,
+      412
+    ]
+  ],
+  "font_scales": [
+    1.0,
+    1.5,
+    2.0
+  ],
+  "screenshot_files": [
+    "fixed_592x320.png",
+    "fixed_592x320_font150.png",
+    "fixed_592x320_font200.png",
+    "fixed_640x360.png",
+    "fixed_640x360_font150.png",
+    "fixed_640x360_font200.png",
+    "fixed_800x360.png",
+    "fixed_800x360_font150.png",
+    "fixed_800x360_font200.png",
+    "fixed_915x412.png",
+    "fixed_915x412_font150.png",
+    "fixed_915x412_font200.png",
+    "fixed_experimental_592x320_font200.png",
+    "fixed_night_640x360.png",
+    "fixed_no_location_592x320_font200.png",
+    "fixed_reverse_800x360.png",
+    "fixed_unconfigured_592x320_font200.png",
+    "fixed_wind_rain_592x320_font200.png",
+    "settings_landscape_800x360.png",
+    "settings_weather_800x360.png"
+  ],
+  "physical_device_tested": false,
+  "live_weather_credentials_tested": false
+}

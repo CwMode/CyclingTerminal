@@ -22,6 +22,7 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.unit.dp
 import kotlin.math.cos
 import kotlin.math.sin
 
@@ -85,7 +86,7 @@ fun CompassRose(heading: Float, modifier: Modifier = Modifier) {
             val labelPaint = Paint().apply {
                 isAntiAlias = true
                 textAlign = Paint.Align.CENTER
-                textSize = radius * 0.185f
+                textSize = (radius * 0.185f).coerceAtLeast(11.dp.toPx()).coerceAtMost(radius * 0.28f)
                 typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
             }
             val fm = labelPaint.fontMetrics
